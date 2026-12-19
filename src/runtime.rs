@@ -17,6 +17,8 @@ pub const DEFAULT_CONFIG: &str = "\
 # Comforts — server rules. Disabled features are upstream's own defaults.
 # The time of day a sleeping bag can be used: NONE, DAY, NIGHT or DAY_OR_NIGHT.
 sleepingBagUse = \"NIGHT\"
+# The time of day a hammock can be used: NONE, DAY, NIGHT or DAY_OR_NIGHT.
+hammockUse = \"DAY\"
 # What percentage of players must sleep to skip the day. -1 uses the
 # playersSleepingPercentage game rule.
 daySleepingPercentage = -1
@@ -28,8 +30,13 @@ dayWakeTimeOffset = 0
 nightWakeTimeOffset = 0
 # Refuse another sleep for a while after one.
 restrictSleeping = false
+# How much of a sleep counts as tired time: after a sleep the next one is
+# refused for sleeptime / restMultiplier ticks (1 to 20; larger sleeps sooner).
+restMultiplier = 2.0
 # A sleep in a sleeping bag resets the time since rest (phantoms).
 sleepingBagsStopPhantoms = true
+# A sleep in a hammock resets the time since rest (phantoms).
+hammocksStopPhantoms = true
 # Percent chance a sleeping bag breaks when its sleeper wakes.
 sleepingBagBreakChance = 0
 ";
@@ -89,10 +96,15 @@ pub enum SleepCheck {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub sleeping_bag_use: TimeUse,
+    pub hammock_use: TimeUse,
     pub day_wake_time_offset: i64,
     pub night_wake_time_offset: i64,
     pub restrict_sleeping: bool,
+    /// `restMultiplier`: how many ticks of sleep count as one tick of tired
+    /// time (`ComfortsEvents.onWakeUp`).
+    pub rest_multiplier: f64,
     pub sleeping_bags_stop_phantoms: bool,
+    pub hammocks_stop_phantoms: bool,
     /// Percent, 0 to 100.
     pub sleeping_bag_break_chance: f64,
 }
@@ -101,10 +113,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             sleeping_bag_use: TimeUse::Night,
+            hammock_use: TimeUse::Day,
             day_wake_time_offset: 0,
             night_wake_time_offset: 0,
             restrict_sleeping: false,
+            rest_multiplier: 2.0,
             sleeping_bags_stop_phantoms: true,
+            hammocks_stop_phantoms: true,
             sleeping_bag_break_chance: 0.0,
         }
     }
@@ -116,6 +131,10 @@ const DAY_END: i64 = 11_900;
 
 /// Upstream's clamp on both wake offsets (`defineInRange(…, -2000, 2000)`).
 const WAKE_OFFSET_LIMIT: i64 = 2_000;
+
+/// Upstream's clamp on `restMultiplier` (`defineInRange(…, 2.0, 1.0, 20.0)`).
+const REST_MULTIPLIER_MIN: f64 = 1.0;
+const REST_MULTIPLIER_MAX: f64 = 20.0;
 
 fn clamp_i64(value: i64, low: i64, high: i64) -> i64 {
     value.clamp(low, high)
@@ -151,6 +170,11 @@ pub fn parse_config(text: &str) -> Config {
                     config.sleeping_bag_use = use_;
                 }
             }
+            "hammockUse" | "hammock_use" => {
+                if let Some(use_) = TimeUse::parse(value) {
+                    config.hammock_use = use_;
+                }
+            }
             // Accepted for upstream parity. The day-sleep slice is deferred
             // and the pin has no sleep-count override, so nothing reads it.
             "daySleepingPercentage" | "day_sleeping_percentage" => {}
@@ -171,9 +195,21 @@ pub fn parse_config(text: &str) -> Config {
                     config.restrict_sleeping = b;
                 }
             }
+            "restMultiplier" | "rest_multiplier" => {
+                if let Ok(n) = value.parse::<f64>()
+                    && n.is_finite()
+                {
+                    config.rest_multiplier = n.clamp(REST_MULTIPLIER_MIN, REST_MULTIPLIER_MAX);
+                }
+            }
             "sleepingBagsStopPhantoms" | "sleeping_bags_stop_phantoms" => {
                 if let Ok(b) = value.parse::<bool>() {
                     config.sleeping_bags_stop_phantoms = b;
+                }
+            }
+            "hammocksStopPhantoms" | "hammocks_stop_phantoms" => {
+                if let Ok(b) = value.parse::<bool>() {
+                    config.hammocks_stop_phantoms = b;
                 }
             }
             "sleepingBagBreakChance" | "sleeping_bag_break_chance" | "break_chance" => {
@@ -198,6 +234,8 @@ fn format_config(config: &Config) -> String {
 # Comforts — server rules. Disabled features are upstream's own defaults.
 # The time of day a sleeping bag can be used: NONE, DAY, NIGHT or DAY_OR_NIGHT.
 sleepingBagUse = \"{}\"
+# The time of day a hammock can be used: NONE, DAY, NIGHT or DAY_OR_NIGHT.
+hammockUse = \"{}\"
 # What percentage of players must sleep to skip the day. -1 uses the
 # playersSleepingPercentage game rule.
 daySleepingPercentage = -1
@@ -209,16 +247,24 @@ dayWakeTimeOffset = {}
 nightWakeTimeOffset = {}
 # Refuse another sleep for a while after one.
 restrictSleeping = {}
+# How much of a sleep counts as tired time: after a sleep the next one is
+# refused for sleeptime / restMultiplier ticks (1 to 20; larger sleeps sooner).
+restMultiplier = {:?}
 # A sleep in a sleeping bag resets the time since rest (phantoms).
 sleepingBagsStopPhantoms = {}
+# A sleep in a hammock resets the time since rest (phantoms).
+hammocksStopPhantoms = {}
 # Percent chance a sleeping bag breaks when its sleeper wakes.
 sleepingBagBreakChance = {}
 ",
         config.sleeping_bag_use.as_str(),
+        config.hammock_use.as_str(),
         config.day_wake_time_offset,
         config.night_wake_time_offset,
         config.restrict_sleeping,
+        config.rest_multiplier,
         config.sleeping_bags_stop_phantoms,
+        config.hammocks_stop_phantoms,
         config.sleeping_bag_break_chance,
     )
 }
@@ -237,9 +283,22 @@ pub fn day_span(config: &Config) -> (i64, i64) {
 /// (`0` to `23999`).
 #[must_use]
 pub fn time_check(config: &Config, time_of_day: i64) -> SleepCheck {
+    block_time_check(config, false, time_of_day)
+}
+
+/// `checkTime` by block class (`ComfortsEvents.checkTime`): a hammock reads
+/// `hammockUse`, a sleeping bag reads `sleepingBagUse`; the day span and the
+/// ALLOW/DEFAULT/DENY mapping are the same.
+#[must_use]
+pub fn block_time_check(config: &Config, hammock: bool, time_of_day: i64) -> SleepCheck {
     let (start, end) = day_span(config);
     let in_day = time_of_day > start && time_of_day < end;
-    match config.sleeping_bag_use {
+    let use_ = if hammock {
+        config.hammock_use
+    } else {
+        config.sleeping_bag_use
+    };
+    match use_ {
         TimeUse::None => SleepCheck::Deny,
         TimeUse::Night => SleepCheck::Default,
         TimeUse::Day if in_day => SleepCheck::Allow,
@@ -290,11 +349,152 @@ pub fn is_sleeping_bed(block: &str) -> bool {
     block.starts_with("comforts:") && block.ends_with("_bed")
 }
 
+/// Whether `block` is one of this port's hammocks (`<colour>_hammock_bed`):
+/// a sleeping bed whose time rule and phantom rule are the hammock keys'.
+#[must_use]
+pub fn is_hammock_bed(block: &str) -> bool {
+    block.starts_with("comforts:") && block.ends_with("_hammock_bed")
+}
+
+/// Whether `item` is one of this port's hammock items: the placement hook
+/// answers for the whole family, not one colour. A hammock block's item id is
+/// the block id, so this is the same family rule as [`is_hammock_bed`].
+#[must_use]
+pub fn is_hammock_item(item: &str) -> bool {
+    is_hammock_bed(item)
+}
+
+/// Whether a click face is vertical (`[0, 1, 0]` or `[0, -1, 0]`): a rope
+/// mounts on wall faces only (`RopeAndNailBlock.getStateForPlacement` returns
+/// null for a floor or ceiling click).
+#[must_use]
+pub fn is_vertical_face(face: [i32; 3]) -> bool {
+    face[1] != 0
+}
+
+/// The unit step a horizontal `facing` name points along, or `None` for a
+/// vertical or unknown name (a hammock never faces up or down).
+#[must_use]
+pub fn facing_vec(facing: &str) -> Option<[i32; 3]> {
+    match facing {
+        "north" => Some([0, 0, -1]),
+        "south" => Some([0, 0, 1]),
+        "west" => Some([-1, 0, 0]),
+        "east" => Some([1, 0, 0]),
+        _ => None,
+    }
+}
+
+fn step(pos: [i32; 3], vec: [i32; 3], times: i32) -> [i32; 3] {
+    [
+        pos[0] + vec[0] * times,
+        pos[1] + vec[1] * times,
+        pos[2] + vec[2] * times,
+    ]
+}
+
+/// The partner rope's cell: three steps along the first rope's facing from
+/// the rope (`HammockItem.useOn`).
+#[must_use]
+pub fn partner_pos(rope: [i32; 3], facing: &str) -> Option<[i32; 3]> {
+    facing_vec(facing).map(|vec| step(rope, vec, 3))
+}
+
+/// The hammock's two cells between partnered ropes, foot first.
+#[must_use]
+pub fn hammock_cells(rope: [i32; 3], facing: &str) -> Option<([i32; 3], [i32; 3])> {
+    facing_vec(facing).map(|vec| (step(rope, vec, 1), step(rope, vec, 2)))
+}
+
+/// `hasPartneredRopes`: the facings are opposite horizontals and neither rope
+/// is already supporting a hammock.
+#[must_use]
+pub fn ropes_partner(
+    facing_a: &str,
+    facing_b: &str,
+    supporting_a: bool,
+    supporting_b: bool,
+) -> bool {
+    !supporting_a
+        && !supporting_b
+        && match (facing_vec(facing_a), facing_vec(facing_b)) {
+            (Some(a), Some(b)) => a == [-b[0], -b[1], -b[2]],
+            _ => false,
+        }
+}
+
+/// `dropRopeSupport`: from one broken half (its `part` and the bed's
+/// `facing`), the two rope cells beyond the foot and beyond the head.
+#[must_use]
+pub fn rope_ends(half: [i32; 3], part: &str, facing: &str) -> Option<([i32; 3], [i32; 3])> {
+    let vec = facing_vec(facing)?;
+    let foot = match part {
+        "foot" => half,
+        "head" => step(half, vec, -1),
+        _ => return None,
+    };
+    Some((step(foot, vec, -1), step(foot, vec, 2)))
+}
+
+/// `RopeAndNailBlock.canSurvive` -> `dropHammock`: whether a hammock half must
+/// break because the neighbour that changed at `changed` is one of the two rope
+/// cells it hangs from and no longer holds a rope.
+#[must_use]
+pub fn rope_support_gone(
+    half: [i32; 3],
+    part: &str,
+    facing: &str,
+    changed: [i32; 3],
+    neighbour_is_rope: bool,
+) -> bool {
+    if neighbour_is_rope {
+        return false;
+    }
+    rope_ends(half, part, facing)
+        .is_some_and(|(first, second)| changed == first || changed == second)
+}
+
 /// `restrictSleeping`: a player whose tired time has not passed is refused
 /// (`ComfortsEvents.onSleep`).
 #[must_use]
 pub fn may_sleep(restrict: bool, tired_until: i64, day_time: i64) -> bool {
     !restrict || tired_until <= day_time
+}
+
+/// The clock time another sleep is refused until, after a sleep of `slept`
+/// ticks ending at `now` (`ComfortsEvents.onWakeUp`:
+/// `wakeTime + timeSlept / restMultiplier`; a larger multiplier sleeps
+/// sooner). `multiplier` comes from the clamped config, so it is at least 1.
+#[must_use]
+pub fn tired_until_after(now: i64, slept: i64, multiplier: f64) -> i64 {
+    let window = (slept as f64 / multiplier).max(0.0);
+    now.saturating_add(window as i64)
+}
+
+/// `RopeAndNailBlock.isSupporting`: a rope's support claim counts only while
+/// a complete hammock hangs between the pair, so a claim left behind by a
+/// shape-driven removal never blocks the next hammock.
+#[must_use]
+pub fn support_holds(claimed: bool, foot_half: bool, head_half: bool) -> bool {
+    claimed && foot_half && head_half
+}
+
+/// `dropHammock`: whether a rope that claims support must drop the claim now
+/// that `changed` (one of its neighbours) moved and no complete hammock stands
+/// between the pair any more.
+#[must_use]
+pub fn support_clears(
+    supporting: bool,
+    rope: [i32; 3],
+    facing: &str,
+    changed: [i32; 3],
+    foot_half: bool,
+    head_half: bool,
+) -> bool {
+    if !supporting || support_holds(true, foot_half, head_half) {
+        return false;
+    }
+    hammock_cells(rope, facing).is_some_and(|(foot, head)| changed == foot || changed == head)
 }
 
 #[cfg(test)]
@@ -520,5 +720,286 @@ sleepingBagBreakChance = 250
         assert!(!is_day(18_000));
         assert!(!is_day(23_999));
         assert!(is_day(24_000));
+    }
+
+    /// Upstream's hammock defaults: `hammockUse = DAY`, `hammocksStopPhantoms = true`
+    /// (`ComfortsConfig.java`, `FINDINGS.md` time-of-day rules), and the written
+    /// default file carries both keys.
+    #[test]
+    fn the_hammock_defaults_are_upstreams() {
+        let config = Config::default();
+        assert_eq!(config.hammock_use, TimeUse::Day);
+        assert!(config.hammocks_stop_phantoms);
+        assert!(DEFAULT_CONFIG.contains("hammockUse = \"DAY\""));
+        assert!(DEFAULT_CONFIG.contains("hammocksStopPhantoms = true"));
+    }
+
+    /// The hammock keys parse in upstream camelCase and snake_case spellings.
+    #[test]
+    fn parsing_reads_the_hammock_keys() {
+        let config = parse_config("hammockUse = \"NIGHT\"\nhammocksStopPhantoms = false\n");
+        assert_eq!(config.hammock_use, TimeUse::Night);
+        assert!(!config.hammocks_stop_phantoms);
+        let snake = parse_config("hammock_use = \"DAY_OR_NIGHT\"\n");
+        assert_eq!(snake.hammock_use, TimeUse::DayOrNight);
+        assert!(snake.hammocks_stop_phantoms, "unset key keeps the default");
+    }
+
+    /// `checkTime` branches by block class: at the defaults a hammock allows the
+    /// day span and refuses the night, while a sleeping bag defers both hours.
+    #[test]
+    fn the_hammock_time_check_uses_hammock_use_not_the_bags() {
+        let config = Config::default();
+        assert_eq!(block_time_check(&config, true, 6_000), SleepCheck::Allow);
+        assert_eq!(block_time_check(&config, true, 18_000), SleepCheck::Deny);
+        assert_eq!(block_time_check(&config, false, 6_000), SleepCheck::Default);
+        assert_eq!(
+            block_time_check(&config, false, 18_000),
+            SleepCheck::Default
+        );
+        let flipped = Config {
+            hammock_use: TimeUse::None,
+            ..Config::default()
+        };
+        assert_eq!(block_time_check(&flipped, true, 6_000), SleepCheck::Deny);
+        assert_eq!(
+            block_time_check(&flipped, false, 6_000),
+            SleepCheck::Default,
+            "the bag rule is untouched by the hammock key"
+        );
+    }
+
+    /// Only the port's hammock ids are hammocks: `<colour>_hammock_bed` in the
+    /// comforts namespace (the `_bed` suffix the sleep path needs).
+    #[test]
+    fn only_hammock_beds_are_recognised_as_hammocks() {
+        assert!(is_hammock_bed("comforts:white_hammock_bed"));
+        assert!(!is_hammock_bed("comforts:sleeping_bed"));
+        assert!(!is_hammock_bed("comforts:red_sleeping_bed"));
+        assert!(!is_hammock_bed("minecraft:white_bed"));
+        assert!(!is_hammock_bed("comforts:hammock_white"));
+    }
+
+    /// Every hammock colour is one family for the placement hook: the held
+    /// item's id is the block's id, so all 16 colours answer, and the bags,
+    /// the rope and another mod's ids never do.
+    #[test]
+    fn every_hammock_colour_is_a_hammock_item() {
+        for colour in [
+            "white",
+            "orange",
+            "magenta",
+            "light_blue",
+            "yellow",
+            "lime",
+            "pink",
+            "gray",
+            "light_gray",
+            "cyan",
+            "purple",
+            "blue",
+            "brown",
+            "green",
+            "red",
+            "black",
+        ] {
+            assert!(
+                is_hammock_item(&format!("comforts:{colour}_hammock_bed")),
+                "{colour} is a hammock"
+            );
+        }
+        assert!(!is_hammock_item("comforts:sleeping_bed"));
+        assert!(!is_hammock_item("comforts:red_sleeping_bed"));
+        assert!(!is_hammock_item("comforts:rope_and_nail"));
+        assert!(!is_hammock_item("foo:white_hammock_bed"));
+    }
+
+    /// `HammockItem.useOn` geometry: the partner rope stands three cells along
+    /// the first rope's facing, and the hammock halves fill the two cells between.
+    #[test]
+    fn the_partner_rope_and_hammock_cells_follow_the_facing() {
+        assert_eq!(partner_pos([0, 64, 0], "east"), Some([3, 64, 0]));
+        assert_eq!(partner_pos([0, 64, 0], "west"), Some([-3, 64, 0]));
+        assert_eq!(partner_pos([0, 64, 0], "north"), Some([0, 64, -3]));
+        assert_eq!(partner_pos([0, 64, 0], "south"), Some([0, 64, 3]));
+        assert_eq!(partner_pos([0, 64, 0], "up"), None);
+        assert_eq!(
+            hammock_cells([0, 64, 0], "east"),
+            Some(([1, 64, 0], [2, 64, 0]))
+        );
+        assert_eq!(hammock_cells([0, 64, 0], "down"), None);
+    }
+
+    /// `hasPartneredRopes`: opposite facings and neither rope supporting yet.
+    #[test]
+    fn partnered_ropes_need_opposite_facings_and_no_support() {
+        assert!(ropes_partner("east", "west", false, false));
+        assert!(ropes_partner("north", "south", false, false));
+        assert!(!ropes_partner("east", "east", false, false));
+        assert!(!ropes_partner("east", "west", true, false));
+        assert!(!ropes_partner("east", "west", false, true));
+        assert!(!ropes_partner("east", "up", false, false));
+    }
+
+    /// `RopeAndNailBlock.getStateForPlacement` returns null for a floor or
+    /// ceiling click: the rope mounts on wall faces only, and the click is
+    /// refused (nothing placed, the stack kept) on both sides.
+    #[test]
+    fn a_vertical_click_face_is_refused_for_the_rope() {
+        assert!(is_vertical_face([0, 1, 0]), "the top face");
+        assert!(is_vertical_face([0, -1, 0]), "the bottom face");
+        assert!(!is_vertical_face([1, 0, 0]), "the east face");
+        assert!(!is_vertical_face([-1, 0, 0]), "the west face");
+        assert!(!is_vertical_face([0, 0, 1]), "the south face");
+        assert!(!is_vertical_face([0, 0, -1]), "the north face");
+    }
+
+    /// `dropRopeSupport`: from either broken half, the ropes stand one cell
+    /// beyond the foot and one beyond the head.
+    #[test]
+    fn the_rope_ends_stand_beyond_both_halves() {
+        assert_eq!(
+            rope_ends([2, 64, 0], "head", "east"),
+            Some(([0, 64, 0], [3, 64, 0]))
+        );
+        assert_eq!(
+            rope_ends([1, 64, 0], "foot", "east"),
+            Some(([0, 64, 0], [3, 64, 0]))
+        );
+        assert_eq!(
+            rope_ends([5, 64, 5], "foot", "north"),
+            Some(([5, 64, 6], [5, 64, 3]))
+        );
+        assert_eq!(rope_ends([0, 64, 0], "head", "up"), None);
+        assert_eq!(rope_ends([0, 64, 0], "middle", "east"), None);
+    }
+
+    /// `RopeAndNailBlock.canSurvive` -> `dropHammock`: a hammock half breaks
+    /// when the neighbour that changed is one of its two rope cells and no
+    /// longer holds a rope.
+    #[test]
+    fn a_hammock_half_loses_support_when_its_rope_changed_away() {
+        // The foot at [1,64,0] facing east hangs from the ropes at [0,64,0] and [3,64,0].
+        assert!(rope_support_gone(
+            [1, 64, 0],
+            "foot",
+            "east",
+            [0, 64, 0],
+            false
+        ));
+        assert!(
+            rope_support_gone([1, 64, 0], "foot", "east", [3, 64, 0], false),
+            "the far rope counts too"
+        );
+        assert!(
+            !rope_support_gone([1, 64, 0], "foot", "east", [0, 64, 0], true),
+            "a rope still there keeps the hammock"
+        );
+        assert!(
+            !rope_support_gone([1, 64, 0], "foot", "east", [1, 64, -1], false),
+            "another neighbour is not a rope cell"
+        );
+        // The head at [2,64,0] hangs from the same two ropes.
+        assert!(rope_support_gone(
+            [2, 64, 0],
+            "head",
+            "east",
+            [3, 64, 0],
+            false
+        ));
+        assert!(!rope_support_gone(
+            [2, 64, 0],
+            "middle",
+            "east",
+            [3, 64, 0],
+            false
+        ));
+    }
+
+    /// `RopeAndNailBlock.isSupporting`: a rope's claim counts only while a
+    /// complete hammock hangs between the pair, so a claim left behind by a
+    /// shape-driven removal never blocks the next hammock.
+    #[test]
+    fn a_support_claim_holds_only_while_a_hammock_hangs() {
+        assert!(support_holds(true, true, true));
+        assert!(
+            !support_holds(true, false, true),
+            "a stale claim is not support"
+        );
+        assert!(!support_holds(true, true, false));
+        assert!(
+            !support_holds(false, true, true),
+            "an unclaimed rope does not support"
+        );
+    }
+
+    /// `restMultiplier` scales the tired window after a sleep
+    /// (`ComfortsEvents.onWakeUp`: `wakeTime + timeSlept / restMultiplier`):
+    /// a slept-away night (~6000 ticks) leaves a player tired for ~3000 ticks
+    /// at the default 2.0 and ~300 at upstream's maximum 20.
+    #[test]
+    fn the_rest_multiplier_scales_the_tired_window() {
+        assert_eq!(tired_until_after(24_000, 6_000, 2.0), 27_000);
+        assert_eq!(tired_until_after(24_000, 6_000, 20.0), 24_300);
+        assert_eq!(tired_until_after(24_000, 6_000, 1.0), 30_000);
+        assert_eq!(tired_until_after(24_000, 0, 2.0), 24_000);
+        assert_eq!(
+            tired_until_after(i64::MAX - 1, 10, 1.0),
+            i64::MAX,
+            "saturates instead of overflowing"
+        );
+    }
+
+    /// The `restMultiplier` key parses in both spellings and clamps to
+    /// upstream's range (`defineInRange("restMultiplier", 2.0, 1.0, 20.0)`),
+    /// like every other numeric key: a broken file never makes every sleep fail.
+    #[test]
+    fn parsing_reads_and_clamps_the_rest_multiplier() {
+        assert_eq!(parse_config("restMultiplier = 5\n").rest_multiplier, 5.0);
+        assert_eq!(
+            parse_config("rest_multiplier = 10.5\n").rest_multiplier,
+            10.5
+        );
+        assert_eq!(
+            parse_config("restMultiplier = 1000\n").rest_multiplier,
+            20.0,
+            "upstream's maximum"
+        );
+        assert_eq!(parse_config("restMultiplier = 0.5\n").rest_multiplier, 1.0);
+        assert_eq!(
+            parse_config("restMultiplier = nope\n").rest_multiplier,
+            2.0,
+            "an unreadable value keeps the default"
+        );
+        assert_eq!(parse_config("restMultiplier = NaN\n").rest_multiplier, 2.0);
+    }
+
+    /// `dropHammock`: a rope that claims support drops the claim when one of
+    /// its hammock cells changed and no complete hammock stands there any more.
+    #[test]
+    fn a_rope_drops_its_claim_when_a_hammock_cell_changes() {
+        let rope = [3, 64, 5];
+        let (foot, head) = hammock_cells(rope, "east").expect("east is horizontal");
+        assert!(support_clears(true, rope, "east", foot, false, false));
+        assert!(
+            support_clears(true, rope, "east", head, true, false),
+            "either cell changed"
+        );
+        assert!(
+            !support_clears(true, rope, "east", foot, true, true),
+            "a hung hammock keeps the claim"
+        );
+        assert!(
+            !support_clears(false, rope, "east", foot, false, false),
+            "nothing claimed, nothing to clear"
+        );
+        assert!(
+            !support_clears(true, rope, "east", [9, 64, 9], false, false),
+            "another neighbour is not a hammock cell"
+        );
+        assert!(
+            !support_clears(true, rope, "up", foot, false, false),
+            "a vertical facing has no hammock cells"
+        );
     }
 }

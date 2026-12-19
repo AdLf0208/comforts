@@ -15,25 +15,24 @@
 //! | `spawn-point` (`player_spawn_point_set`, with a `cause`) | `Hooks::player_set_spawn` (no cause; the block at `pos` answers it) |
 //! | `sleep-finished` (`sleep_finished_time` v1, wrote `new_time`) | `Hooks::sleep_finished_time` v2 (`ClockAdjustment::Absolute`) |
 //!
-//! The rules and every number live in [`runtime`], byte-identical to the retired bundle's
-//! `runtime.rs` and tested by `cargo test` without the game; this file only reads the game,
-//! calls `runtime`, and writes the result back.
+//! The rules and every number live in [`runtime`], the pure engine tested by
+//! `cargo test` without the game; this file only reads the game, calls
+//! `runtime`, and writes the result back.
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
-    self, BlockUpdateFlags, CanPlayerSleepEvent, ClockAdjustment, Config as ModConfig, ConfigFile,
-    ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, ConfigUnloadingEvent, Flow, Hooks,
-    HostSide, PlayerBedEnterEvent, PlayerBedLeaveEvent, PlayerDeepSleepEvent, PlayerSetSpawnEvent,
-    RegisterConfigsEvent, ServerHost, SleepFinishedTimeEvent, SoundSource, StatType, Text,
+    self, BlockMetadata, BlockPart, BlockState, BlockUpdateFlags, CanContinueSleepingEvent,
+    CanPlayerSleepEvent, ClockAdjustment, Config as ModConfig, ConfigFile, ConfigKind,
+    ConfigLoadingEvent, ConfigReloadingEvent, ConfigUnloadingEvent, Flow, GameMode, Hand, Hooks,
+    Host, HostBlockStates, HostSide, InteractionResult, LevelTicksHost, PlayerBedEnterEvent,
+    PlayerBedLeaveEvent, PlayerDeepSleepEvent, PlayerDestroyedBlockEvent, PlayerSetSpawnEvent,
+    RegisterConfigsEvent, Registrar, RegistrationContext, ServerHost, SleepFinishedTimeEvent,
+    SleepProblem, SoundSource, StatType, Text, UpdateShapeEvent, UseItemOnBlockEvent, UsePhase,
 };
 use runtime::{Config, TimeUse};
 
 pub mod runtime;
-
-/// Upstream's `restMultiplier` default (2.0): a sleeper is tired for half the time it
-/// slept. Not configurable in this slice.
-const REST_MULTIPLIER: f64 = 2.0;
 
 /// Upstream breaks the bag only after this long asleep (`ComfortsEvents.onWakeUp`,
 /// `timeSlept > 500`).
@@ -88,6 +87,29 @@ struct PlayerSleep {
     tired_until: i64,
 }
 
+/// The rope block a hammock hangs from (`HammockItem.useOn` clicks it).
+const ROPE_ID: &str = "comforts:rope_and_nail";
+
+/// The sixteen hammock colours; the block ids are `<colour>_hammock_bed`.
+const HAMMOCK_COLOURS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
 #[derive(Default)]
 struct Mod {
     config: Mutex<Option<Config>>,
@@ -121,6 +143,97 @@ impl Hooks for Mod {
         self.drop_config(event.config);
     }
 
+    /// Attach the block parts: the rope drops its own `supporting` claim when
+    /// the hammock half beside it goes away, and a hammock half whose
+    /// supporting rope left the world breaks itself. The ladder template
+    /// already carries the rope's wall placement and its real `waterlogged`.
+    fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+        let rope = registrar.block_key(ROPE_ID);
+        registrar.block_part(rope, RopePart);
+        for colour in HAMMOCK_COLOURS {
+            let id = format!("comforts:{colour}_hammock_bed");
+            let key = registrar.block_key(&id);
+            registrar.block_part(key, HammockPart);
+        }
+    }
+
+    /// A hammock or rope click (`HammockItem.useOn`, `RopeAndNailBlock`'s
+    /// placement): a rope mounts on wall faces only, so a floor/ceiling rope
+    /// click is refused here on both sides; a hammock click needs a partnered
+    /// rope pair, and any other click with one in hand is refused and the
+    /// stack kept; a partnered click writes both halves between the ropes,
+    /// consumes one, and marks both ropes supporting.
+    fn use_item_on_block(&self, host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
+        if event.phase != UsePhase::ItemBeforeBlock {
+            return Flow::Continue;
+        }
+        let click = event.click;
+        let Some(stack) = click.stack else {
+            return Flow::Continue;
+        };
+        let (item, server, client) = match host {
+            HostSide::Server(host) => (stack.item().id(&*host), Some(host), None),
+            HostSide::Client(host) => (stack.item().id(&*host), None, Some(host)),
+        };
+        // The rope mounts on wall faces only (`RopeAndNailBlock.getStateForPlacement`
+        // returns null for a floor or ceiling click; the ladder template enforces the
+        // same). The port refuses the vertical click here on both sides as well, so
+        // the stack is kept before any prediction: measured in 0.2.4 (run
+        // 49902557938: one rope gone, no rope placed).
+        if refused_rope_click(&item, click.hit.face) {
+            *event.cancellation_result = InteractionResult::Fail;
+            return Flow::Cancel;
+        }
+        let Some(host) = server else {
+            // The click still reaches the server (`interaction_prediction` sends
+            // the packet whatever the client answers), so a hammock click the
+            // server will refuse only cancels the client's prediction here: the
+            // predicted vanilla bed placement would shrink the stack the server
+            // never changes (measured in 0.2.8, run 50283956029: one hammock
+            // gone from the client after a refused missing-partner click).
+            if let Some(client) = client
+                && runtime::is_hammock_item(&item)
+            {
+                let dimension = click.dimension.key().id().to_owned();
+                if hammock_verdict(&*client, &dimension, click.pos).is_err() {
+                    *event.cancellation_result = InteractionResult::Fail;
+                    return Flow::Cancel;
+                }
+            }
+            return Flow::Continue;
+        };
+        if !runtime::is_hammock_item(&item) {
+            return Flow::Continue;
+        }
+        match place_hammock(host, click, &item) {
+            Ok(()) => {
+                *event.cancellation_result = InteractionResult::Success;
+                Flow::Cancel
+            }
+            Err(message) => {
+                if let Some(player) = host.player(click.player) {
+                    let _ = player.action_bar(host, Text::translate(message, Vec::new()));
+                }
+                // Claim the click (Success): a Fail here falls through to the
+                // clicked block's own use (the rope used to be a lever, whose
+                // use toggles `powered` - run 49734322504).
+                *event.cancellation_result = InteractionResult::Success;
+                Flow::Cancel
+            }
+        }
+    }
+
+    /// A half or a rope was destroyed: release the ropes' support, and a
+    /// supporting rope pulled out drops the hammock it held
+    /// (`HammockBlock.playerWillDestroy`, `RopeAndNailBlock.playerWillDestroy`).
+    fn player_destroyed_block(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerDestroyedBlockEvent,
+    ) {
+        on_block_destroyed(host, event.pos, event.state);
+    }
+
     /// The bag's time window (`ComfortsEvents.checkTime`) decides whether vanilla's
     /// refusal stands, and `restrictSleeping` may refuse a player who just slept.
     fn can_player_sleep(&self, host: &mut dyn ServerHost, event: &mut CanPlayerSleepEvent<'_>) {
@@ -130,14 +243,22 @@ impl Hooks for Mod {
         let Some(block) = level.block(host, event.pos) else {
             return;
         };
-        if !runtime::is_sleeping_bed(&block.id(host)) {
+        let block_id = block.id(host);
+        if !runtime::is_sleeping_bed(&block_id) {
             return;
         }
+        let hammock = runtime::is_hammock_bed(&block_id);
         let Some(now) = level.day_time(host) else {
             return;
         };
         let tired_until = self.tired_until(event.player);
-        match problem_after(&self.config(), event.problem.as_deref(), now, tired_until) {
+        match problem_after(
+            &self.config(),
+            hammock,
+            event.problem.as_deref(),
+            now,
+            tired_until,
+        ) {
             Problem::Keep => {}
             Problem::Clear => *event.problem = None,
             Problem::Now => *event.problem = Some("not_possible_now".to_owned()),
@@ -153,6 +274,31 @@ impl Hooks for Mod {
         }
     }
 
+    /// The guest sleep tick re-asks every tick whether a sleeper may go on
+    /// sleeping (`guest_sleep_tick` re-evaluates vanilla's daytime problem).
+    /// A bag the config allows the hour for must answer `Some(true)` or the
+    /// sleeper is woken the next tick — at this pin a DAY-configured daytime
+    /// sleep otherwise starts (`can_player_sleep` clears) and instantly wakes.
+    fn can_continue_sleeping(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut CanContinueSleepingEvent<'_>,
+    ) -> Option<bool> {
+        if event.kind != "minecraft:player" {
+            return None;
+        }
+        let level = host.level(host.dimension())?;
+        let block = level.block(host, event.pos)?;
+        let block_id = block.id(host);
+        if !runtime::is_sleeping_bed(&block_id) {
+            return None;
+        }
+        let hammock = runtime::is_hammock_bed(&block_id);
+        let now = level.day_time(host)?;
+        let tired_until = self.tired_until(event.entity);
+        continue_after(&self.config(), hammock, event.problem, now, tired_until)
+    }
+
     /// The checks passed and the player is entering the bag: remember the sleeper. Never
     /// cancels a sleep the config allowed.
     fn player_bed_enter(
@@ -166,14 +312,22 @@ impl Hooks for Mod {
         let Some(block) = level.block(host, event.pos) else {
             return Flow::Continue;
         };
-        if !runtime::is_sleeping_bed(&block.id(host)) {
+        let block_id = block.id(host);
+        if !runtime::is_sleeping_bed(&block_id) {
             return Flow::Continue;
         }
+        let hammock = runtime::is_hammock_bed(&block_id);
         let Some(started) = level.day_time(host) else {
             return Flow::Continue;
         };
         let config = self.config();
-        let phantom_before = if config.sleeping_bags_stop_phantoms {
+        // `canRest` by block class: hammocks read their own stop-phantoms key.
+        let stop_phantoms = if hammock {
+            config.hammocks_stop_phantoms
+        } else {
+            config.sleeping_bags_stop_phantoms
+        };
+        let phantom_before = if stop_phantoms {
             None
         } else {
             host.player(event.player)
@@ -182,6 +336,7 @@ impl Hooks for Mod {
         self.begin_sleep(
             event.player,
             &config,
+            hammock,
             host.dimension(),
             started,
             phantom_before,
@@ -222,15 +377,22 @@ impl Hooks for Mod {
         let config = self.config();
         let slept = now.saturating_sub(sleeper.started);
         if slept > 0 {
-            self.set_tired_until(event.player, now + (slept as f64 / REST_MULTIPLIER) as i64);
+            self.set_tired_until(
+                event.player,
+                runtime::tired_until_after(now, slept, config.rest_multiplier),
+            );
         }
         let Some(block) = level.block(host, event.pos) else {
             return;
         };
-        if !runtime::is_sleeping_bed(&block.id(host)) {
+        let block_id = block.id(host);
+        if !runtime::is_sleeping_bed(&block_id) {
             return;
         }
-        if should_break(&config, slept, level_roll(host, level)) {
+        // `onWakeUp`'s break roll is inside its SleepingBagBlock arm only:
+        // a hammock sleeper is tired afterwards but the hammock never breaks.
+        let hammock = runtime::is_hammock_bed(&block_id);
+        if !hammock && should_break(&config, slept, level_roll(host, level)) {
             break_bag(host, level, event.pos);
             if let Some(player) = host.player(event.player) {
                 let _ = player.action_bar(
@@ -342,14 +504,20 @@ impl Mod {
         &self,
         player: u128,
         config: &Config,
+        hammock: bool,
         dimension: &str,
         started: i64,
         phantom_before: Option<i32>,
     ) {
+        let use_ = if hammock {
+            config.hammock_use
+        } else {
+            config.sleeping_bag_use
+        };
         let sleeper = Sleeper {
             dimension: dimension.to_owned(),
             started,
-            day_sleeping: matches!(config.sleeping_bag_use, TimeUse::Day | TimeUse::DayOrNight),
+            day_sleeping: matches!(use_, TimeUse::Day | TimeUse::DayOrNight),
             phantom_before,
         };
         self.players().entry(player).or_default().sleeper = Some(sleeper);
@@ -390,7 +558,6 @@ impl Mod {
             })
     }
 }
-
 /// The foot's position from the head and the bed's `facing` (the pin's own
 /// `bed_forward` rule: `facing` points foot → head).
 fn foot_pos(head: [i32; 3], facing: Option<&str>) -> [i32; 3] {
@@ -410,12 +577,19 @@ fn foot_pos(head: [i32; 3], facing: Option<&str>) -> [i32; 3] {
 /// The hook's answer for a sleep attempt (`ComfortsEvents.checkTime`, then
 /// `restrictSleeping`). A problem vanilla already found is never replaced by the
 /// restriction: upstream only refuses a sleeper vanilla would have let in.
-fn problem_after(config: &Config, vanilla: Option<&str>, now: i64, tired_until: i64) -> Problem {
-    let (problem, allowed) = match runtime::time_check(config, now.rem_euclid(24_000)) {
-        runtime::SleepCheck::Allow => (None, true),
-        runtime::SleepCheck::Deny => return Problem::Now,
-        runtime::SleepCheck::Default => (vanilla.map(str::to_owned), false),
-    };
+fn problem_after(
+    config: &Config,
+    hammock: bool,
+    vanilla: Option<&str>,
+    now: i64,
+    tired_until: i64,
+) -> Problem {
+    let (problem, allowed) =
+        match runtime::block_time_check(config, hammock, now.rem_euclid(24_000)) {
+            runtime::SleepCheck::Allow => (None, true),
+            runtime::SleepCheck::Deny => return Problem::Now,
+            runtime::SleepCheck::Default => (vanilla.map(str::to_owned), false),
+        };
     if problem.is_none() && !runtime::may_sleep(config.restrict_sleeping, tired_until, now) {
         return Problem::NotSleepy;
     }
@@ -423,6 +597,28 @@ fn problem_after(config: &Config, vanilla: Option<&str>, now: i64, tired_until: 
         Problem::Clear
     } else {
         Problem::Keep
+    }
+}
+
+/// The continue-sleeping answer for a sleeper in one of this port's bags: the
+/// same rule as [`problem_after`], mapped onto the replace hook's
+/// `Option<bool>` (`None` keeps vanilla's `problem.is_none()` meaning).
+fn continue_after(
+    config: &Config,
+    hammock: bool,
+    problem: Option<SleepProblem>,
+    now: i64,
+    tired_until: i64,
+) -> Option<bool> {
+    let vanilla = match problem {
+        Some(SleepProblem::NotPossibleNow) => Some("not_possible_now"),
+        Some(SleepProblem::NotPossibleHere) => Some("not_possible_here"),
+        _ => None,
+    };
+    match problem_after(config, hammock, vanilla, now, tired_until) {
+        Problem::Clear => Some(true),
+        Problem::Keep => None,
+        Problem::Now | Problem::NotSleepy => Some(false),
     }
 }
 
@@ -502,6 +698,366 @@ fn break_bag(host: &mut dyn ServerHost, level: mod_api::LevelRef, head: [i32; 3]
     );
 }
 
+/// The hammock blocks' part: a half whose supporting rope went away breaks
+/// itself, whatever removed the rope (a wall popping under the rope, a piston,
+/// an explosion), because that removal never reaches the player destroy hook.
+/// Upstream's `RopeAndNailBlock.canSurvive` calls `dropHammock` on the same
+/// path; returning air here makes the level break the half with its drops.
+struct HammockPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for HammockPart {
+    fn update_shape(
+        &self,
+        level: &mut dyn LevelTicksHost,
+        event: &mut UpdateShapeEvent,
+    ) -> Option<BlockState> {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let neighbour_pos = [
+            event.neighbour_pos.x,
+            event.neighbour_pos.y,
+            event.neighbour_pos.z,
+        ];
+        let part = level.state_property(event.state, "part")?;
+        let facing = level.state_property(event.state, "facing")?;
+        let neighbour_is_rope = level.state_block(event.neighbour) == Some(ROPE_ID);
+        if !runtime::rope_support_gone(pos, part, facing, neighbour_pos, neighbour_is_rope) {
+            return None;
+        }
+        level.block_state_id("minecraft:air")
+    }
+}
+
+/// The rope's part: upstream's `SUPPORTING` is a real block property here, and
+/// a shape update may write the block's own new state (the level is otherwise
+/// read-only in this hook). When the hammock half beside a supporting rope goes
+/// away, the rope drops its own claim, so a rope that is left standing never
+/// claims a hammock it no longer holds.
+struct RopePart;
+
+#[mod_api::horizon_part]
+impl BlockPart for RopePart {
+    fn update_shape(
+        &self,
+        level: &mut dyn LevelTicksHost,
+        event: &mut UpdateShapeEvent,
+    ) -> Option<BlockState> {
+        let supporting = level.state_property(event.state, "supporting") == Some("true");
+        if !supporting {
+            return None;
+        }
+        let facing = level.state_property(event.state, "facing")?;
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let changed = [
+            event.neighbour_pos.x,
+            event.neighbour_pos.y,
+            event.neighbour_pos.z,
+        ];
+        let half = |cell: [i32; 3]| {
+            level
+                .block_state(cell)
+                .and_then(|state| level.state_block(state))
+                .is_some_and(runtime::is_hammock_bed)
+        };
+        let (foot, head) = runtime::hammock_cells(pos, facing)?;
+        if !runtime::support_clears(supporting, pos, facing, changed, half(foot), half(head)) {
+            return None;
+        }
+        level.state_with_property(event.state, "supporting", "false")
+    }
+}
+
+/// The refusal messages upstream shows for a hammock click, by case
+/// (`HammockItem.useOn`): not a rope, no partner rope, no space.
+const NO_ROPE: &str = "block.comforts.hammock.no_rope";
+const MISSING_ROPE: &str = "block.comforts.hammock.missing_rope";
+const NO_SPACE: &str = "block.comforts.hammock.no_space";
+
+/// Blocks a hammock half may replace (`canBeReplaced` in upstream's
+/// `getStateForPlacement` covers air, fluids and plants; the port accepts
+/// the common ones and refuses everything solid).
+fn replaceable(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:snow"
+    )
+}
+
+/// Whether this click is a rope refused before placement: the rope mounts on
+/// wall faces only (`RopeAndNailBlock.getStateForPlacement` returns null for a
+/// floor or ceiling click), so the click does nothing and keeps the stack.
+fn refused_rope_click(item: &str, face: [i32; 3]) -> bool {
+    item == ROPE_ID && runtime::is_vertical_face(face)
+}
+
+/// Whether a rope state's `supporting` property claims a hung hammock
+/// (upstream's `RopeAndNailBlock.isSupporting`).
+fn claimed_support(property: Option<String>) -> bool {
+    property.as_deref() == Some("true")
+}
+
+/// Whether the block at `pos` is one of the port's hammock halves.
+fn hammock_half(level: mod_api::LevelRef, host: &dyn Host, pos: [i32; 3]) -> bool {
+    level
+        .block(host, pos)
+        .is_some_and(|block| runtime::is_hammock_bed(&block.id(host)))
+}
+
+/// Drop a rope's `supporting` claim when a rope still stands at `pos`: the
+/// rope's own shape update clears what it can see, and this covers the destroy
+/// hook, where the supporting block is about to leave the world.
+fn release_support(host: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3]) {
+    let is_rope = level
+        .block(host, pos)
+        .is_some_and(|block| block.id(host) == ROPE_ID);
+    if is_rope {
+        host.set_block_property(pos, "supporting", "false");
+    }
+}
+
+/// The hammock's state with this facing and bed part, from its default, for
+/// the colour that was clicked (`hammock_id` is the held item's id, which is
+/// the placed block's id).
+fn hammock_state(
+    host: &mut dyn ServerHost,
+    hammock_id: &str,
+    facing: &str,
+    part: &str,
+) -> Option<BlockState> {
+    let facts: &dyn Host = &*host;
+    let states = facts.block_states();
+    let default = host.block_state_id(hammock_id)?;
+    let faced = default.with(&states, "facing", facing).ok()?;
+    faced.with(&states, "part", part).ok()
+}
+
+/// One hammock from the clicking player's stack (a creative player keeps
+/// theirs, as upstream's `consume` does nothing there).
+fn consume_one(host: &mut dyn ServerHost, player_id: u128, hand: Hand, hammock_id: &str) {
+    let Some(player) = host.player(player_id) else {
+        return;
+    };
+    if player.game_mode(host) == Some(GameMode::Creative) {
+        return;
+    }
+    let Some(slots) = player.inventory_slots(host) else {
+        return;
+    };
+    let selected = if hand == Hand::Main {
+        player
+            .selected_slot(host)
+            .and_then(|slot| u32::try_from(slot).ok())
+    } else {
+        None
+    };
+    let found = slots.into_iter().find(|(at, held)| {
+        held.item().id(&*host) == hammock_id
+            && selected.is_none_or(|slot| *at == slot || hand != Hand::Main)
+    });
+    let Some((slot, held)) = found else {
+        return;
+    };
+    match held.shrink(1) {
+        Some(rest) => {
+            let _ = player.set_inventory_slot(host, slot, Some(rest));
+        }
+        None => {
+            let _ = player.set_inventory_slot(host, slot, None);
+        }
+    }
+}
+
+/// Where a hammock click would hang: the two bed cells, the partner rope and
+/// the clicked rope's facing. The read-only half of `HammockItem.useOn`.
+struct Hang {
+    facing: String,
+    foot: [i32; 3],
+    head: [i32; 3],
+    partner: [i32; 3],
+}
+
+/// Whether a hammock half may replace the block at `pos`.
+fn replaceable_at(host: &dyn Host, level: mod_api::LevelRef, pos: [i32; 3]) -> bool {
+    level
+        .block(host, pos)
+        .map(|block| replaceable(&block.id(host)))
+        .unwrap_or(false)
+}
+
+/// The hammock click's read-only verdict, upstream's checks in its order
+/// (`HammockItem.useOn`): the clicked block is a rope, the partner rope stands
+/// three cells along, the pair is partnered and neither claims a hammock, and
+/// both cells may be replaced. `Err` is upstream's refusal message.
+///
+/// Shared by both sides: the client must refuse before predicting (the
+/// predicted bed placement would shrink the stack the server never changes),
+/// the server is the side that writes.
+fn hammock_verdict(host: &dyn Host, dimension: &str, pos: [i32; 3]) -> Result<Hang, &'static str> {
+    let Some(level) = host.level(dimension) else {
+        return Err(NO_ROPE);
+    };
+    let clicked_id = level
+        .block(host, pos)
+        .map(|block| block.id(host))
+        .unwrap_or_default();
+    if clicked_id != ROPE_ID {
+        return Err(NO_ROPE);
+    }
+    let Some(facing) = level.block_property(host, pos, "facing") else {
+        return Err(NO_ROPE);
+    };
+    let (Some(foot), Some(head), Some(partner)) = (
+        runtime::hammock_cells(pos, &facing).map(|(foot, _)| foot),
+        runtime::hammock_cells(pos, &facing).map(|(_, head)| head),
+        runtime::partner_pos(pos, &facing),
+    ) else {
+        return Err(NO_ROPE);
+    };
+    let partner_id = level
+        .block(host, partner)
+        .map(|block| block.id(host))
+        .unwrap_or_default();
+    if partner_id != ROPE_ID {
+        return Err(MISSING_ROPE);
+    }
+    let partner_facing = level
+        .block_property(host, partner, "facing")
+        .unwrap_or_default();
+    let foot_half = hammock_half(level, host, foot);
+    let head_half = hammock_half(level, host, head);
+    let supporting_a = runtime::support_holds(
+        claimed_support(level.block_property(host, pos, "supporting")),
+        foot_half,
+        head_half,
+    );
+    let supporting_b = runtime::support_holds(
+        claimed_support(level.block_property(host, partner, "supporting")),
+        foot_half,
+        head_half,
+    );
+    if !runtime::ropes_partner(&facing, &partner_facing, supporting_a, supporting_b) {
+        return Err(if supporting_a || supporting_b {
+            NO_SPACE
+        } else {
+            MISSING_ROPE
+        });
+    }
+    if !replaceable_at(host, level, foot) || !replaceable_at(host, level, head) {
+        return Err(NO_SPACE);
+    }
+    Ok(Hang {
+        facing,
+        foot,
+        head,
+        partner,
+    })
+}
+
+/// `HammockItem.useOn` against a clicked rope: the verdict, then place,
+/// consume, mark support. Every other outcome is upstream's refusal message
+/// and no placement.
+fn place_hammock(
+    host: &mut dyn ServerHost,
+    click: &mod_api::BlockClick<'_>,
+    hammock_id: &str,
+) -> Result<(), &'static str> {
+    let dimension = click.dimension.key().id().to_owned();
+    let Hang {
+        facing,
+        foot,
+        head,
+        partner,
+    } = hammock_verdict(host, &dimension, click.pos)?;
+    let (Some(foot_state), Some(head_state)) = (
+        hammock_state(host, hammock_id, &facing, "foot"),
+        hammock_state(host, hammock_id, &facing, "head"),
+    ) else {
+        return Err(NO_SPACE);
+    };
+    let Some(level) = host.level(&dimension) else {
+        return Err(NO_ROPE);
+    };
+    let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+    if level.set_block(host, foot, foot_state, flags).is_err() {
+        return Err(NO_SPACE);
+    }
+    if level.set_block(host, head, head_state, flags).is_err() {
+        if let Some(air) = host.block_state_id("minecraft:air") {
+            let _ = level.set_block(host, foot, air, flags);
+        }
+        return Err(NO_SPACE);
+    }
+    consume_one(host, click.player, click.hand, hammock_id);
+    host.set_block_property(click.pos, "supporting", "true");
+    host.set_block_property(partner, "supporting", "true");
+    Ok(())
+}
+
+/// The destroy side of the support rule: a broken hammock half releases
+/// both ropes; a broken supporting rope drops the hammock it held (its
+/// halves are set to air without drops — upstream drops the head's loot,
+/// recorded as a deviation).
+fn on_block_destroyed(host: &mut dyn ServerHost, pos: [i32; 3], state: BlockState) {
+    let dimension = host.dimension().to_owned();
+    let Some(level) = host.level(&dimension) else {
+        return;
+    };
+    let facts: &dyn Host = &*host;
+    let states = facts.block_states();
+    let Ok(block_id) = states.name(state.block()) else {
+        return;
+    };
+    let block_id = block_id.to_owned();
+    let property = |name: &str| {
+        state
+            .property(&states, name)
+            .ok()
+            .flatten()
+            .map(str::to_owned)
+    };
+    if runtime::is_hammock_bed(&block_id) {
+        let (Some(part), Some(facing)) = (property("part"), property("facing")) else {
+            return;
+        };
+        if let Some((first, second)) = runtime::rope_ends(pos, &part, &facing) {
+            release_support(host, level, first);
+            release_support(host, level, second);
+        }
+    } else if block_id == ROPE_ID && claimed_support(property("supporting")) {
+        let Some(facing) = property("facing") else {
+            return;
+        };
+        if let Some(partner) = runtime::partner_pos(pos, &facing) {
+            release_support(host, level, partner);
+        }
+        let (Some(air), Some((foot, head))) = (
+            host.block_state_id("minecraft:air"),
+            runtime::hammock_cells(pos, &facing),
+        ) else {
+            return;
+        };
+        let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+        for cell in [foot, head] {
+            let ours = level
+                .block(host, cell)
+                .is_some_and(|block| runtime::is_hammock_bed(&block.id(host)));
+            if ours {
+                let _ = level.set_block(host, cell, air, flags);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,7 +1098,7 @@ mod tests {
     fn a_sleeper_is_recorded_with_the_configs_day_sleep() {
         let module = Mod::default();
         let night = Config::default();
-        module.begin_sleep(7, &night, "minecraft:overworld", 18_000, None);
+        module.begin_sleep(7, &night, false, "minecraft:overworld", 18_000, None);
         let sleeper = module.take_sleeper(7).expect("recorded");
         assert_eq!(sleeper.dimension, "minecraft:overworld");
         assert_eq!(sleeper.started, 18_000);
@@ -553,7 +1109,7 @@ mod tests {
             sleeping_bag_use: TimeUse::Day,
             ..Config::default()
         };
-        module.begin_sleep(7, &day, "minecraft:overworld", 6_000, Some(1_200));
+        module.begin_sleep(7, &day, false, "minecraft:overworld", 6_000, Some(1_200));
         assert_eq!(
             module.day_sleeping_in("minecraft:overworld"),
             Some(true),
@@ -607,24 +1163,24 @@ mod tests {
             sleeping_bag_use: TimeUse::None,
             ..Config::default()
         };
-        assert_eq!(problem_after(&none, None, 18_000, 0), Problem::Now);
+        assert_eq!(problem_after(&none, false, None, 18_000, 0), Problem::Now);
         let night = Config::default();
         assert_eq!(
-            problem_after(&night, Some("not_safe"), 18_000, 0),
+            problem_after(&night, false, Some("not_safe"), 18_000, 0),
             Problem::Keep
         );
-        assert_eq!(problem_after(&night, None, 18_000, 0), Problem::Keep);
+        assert_eq!(problem_after(&night, false, None, 18_000, 0), Problem::Keep);
         let day = Config {
             sleeping_bag_use: TimeUse::Day,
             ..Config::default()
         };
         assert_eq!(
-            problem_after(&day, Some("not_possible_now"), 6_000, 0),
+            problem_after(&day, false, Some("not_possible_now"), 6_000, 0),
             Problem::Clear,
             "an allowed day sleep clears what vanilla refused"
         );
         assert_eq!(
-            problem_after(&day, Some("not_safe"), 6_000, 0),
+            problem_after(&day, false, Some("not_safe"), 6_000, 0),
             Problem::Clear,
             "upstream clears any problem it allows, the monster check included"
         );
@@ -634,7 +1190,13 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            problem_after(&day_restrict, Some("not_possible_now"), 6_000, 30_000),
+            problem_after(
+                &day_restrict,
+                false,
+                Some("not_possible_now"),
+                6_000,
+                30_000
+            ),
             Problem::NotSleepy,
             "restrictSleeping applies after the window allows the sleep"
         );
@@ -643,17 +1205,134 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            problem_after(&restrict, None, 18_000, 30_000),
+            problem_after(&restrict, false, None, 18_000, 30_000),
             Problem::NotSleepy
         );
         assert_eq!(
-            problem_after(&restrict, None, 18_000, 18_000),
+            problem_after(&restrict, false, None, 18_000, 18_000),
             Problem::Keep
         );
         assert_eq!(
-            problem_after(&restrict, Some("not_safe"), 18_000, 30_000),
+            problem_after(&restrict, false, Some("not_safe"), 18_000, 30_000),
             Problem::Keep,
             "a vanilla problem is not replaced by the restriction"
+        );
+    }
+
+    #[test]
+    fn a_day_sleeper_may_continue_only_while_the_config_allows_the_hour() {
+        // The guest sleep tick re-asks every tick: a DAY-configured bag must
+        // answer Some(true) at noon or the sleeper is woken the next tick,
+        // and Some(false) outside its window.
+        let day = Config {
+            sleeping_bag_use: TimeUse::Day,
+            ..Config::default()
+        };
+        assert_eq!(
+            continue_after(&day, false, Some(SleepProblem::NotPossibleNow), 6_000, 0),
+            Some(true),
+            "a DAY bag at noon continues despite vanilla's daytime problem"
+        );
+        assert_eq!(
+            continue_after(&day, false, Some(SleepProblem::NotPossibleNow), 18_000, 0),
+            Some(false),
+            "a DAY bag at night wakes the sleeper"
+        );
+        let night = Config::default();
+        assert_eq!(
+            continue_after(&night, false, None, 18_000, 0),
+            None,
+            "no problem: no answer (vanilla continues)"
+        );
+        assert_eq!(
+            continue_after(&night, false, Some(SleepProblem::NotPossibleNow), 6_000, 0),
+            None,
+            "NIGHT keeps vanilla's problem: no answer, vanilla wakes"
+        );
+        assert_eq!(
+            continue_after(
+                &night,
+                false,
+                Some(SleepProblem::NotPossibleHere),
+                18_000,
+                0
+            ),
+            None,
+            "a gone bed at night: Keep defers (no answer, and a present problem wakes)"
+        );
+    }
+
+    #[test]
+    fn a_hammock_at_the_defaults_allows_noon_and_refuses_night() {
+        let config = Config::default();
+        assert_eq!(
+            problem_after(&config, true, Some("not_possible_now"), 6_000, 0),
+            Problem::Clear,
+            "hammockUse=DAY grants the noon sleep vanilla refuses"
+        );
+        assert_eq!(
+            problem_after(&config, true, None, 18_000, 0),
+            Problem::Now,
+            "hammockUse=DAY refuses the night sleep"
+        );
+        assert_eq!(
+            continue_after(&config, true, Some(SleepProblem::NotPossibleNow), 6_000, 0),
+            Some(true),
+            "a hammock sleeper may continue at noon"
+        );
+        assert_eq!(
+            continue_after(&config, true, Some(SleepProblem::NotPossibleNow), 18_000, 0),
+            Some(false),
+            "a hammock sleeper wakes at night"
+        );
+    }
+
+    #[test]
+    fn a_hammock_sleeper_is_a_day_sleeper_at_the_defaults() {
+        let module = Mod::default();
+        module.begin_sleep(
+            7,
+            &Config::default(),
+            true,
+            "minecraft:overworld",
+            6_000,
+            None,
+        );
+        assert_eq!(
+            module.day_sleeping_in("minecraft:overworld"),
+            Some(true),
+            "hammockUse=DAY: the wake skips to the dusk"
+        );
+    }
+
+    #[test]
+    fn a_rope_state_claims_support_only_when_the_property_says_true() {
+        assert!(claimed_support(Some("true".to_owned())));
+        assert!(!claimed_support(Some("false".to_owned())));
+        assert!(
+            !claimed_support(None),
+            "a rope without the property does not claim"
+        );
+    }
+
+    #[test]
+    fn the_hammock_cells_are_the_replaceable_ones() {
+        assert!(replaceable("minecraft:air"));
+        assert!(replaceable("minecraft:water"));
+        assert!(!replaceable("minecraft:stone"));
+        assert!(!replaceable(ROPE_ID));
+        assert!(!replaceable("comforts:red_hammock_bed"));
+    }
+
+    #[test]
+    fn a_vertical_rope_click_is_refused_and_a_wall_click_is_not() {
+        assert!(refused_rope_click(ROPE_ID, [0, 1, 0]), "the top face");
+        assert!(refused_rope_click(ROPE_ID, [0, -1, 0]), "the bottom face");
+        assert!(!refused_rope_click(ROPE_ID, [1, 0, 0]));
+        assert!(!refused_rope_click(ROPE_ID, [0, 0, -1]));
+        assert!(
+            !refused_rope_click("comforts:white_hammock_bed", [0, 1, 0]),
+            "the hammock keeps its own placement path"
         );
     }
 
